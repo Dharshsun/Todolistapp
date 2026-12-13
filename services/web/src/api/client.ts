@@ -1,7 +1,9 @@
 import type { Task, TaskDraft } from '../types'
 
-const env = (import.meta as ImportMeta & { env: Record<string, string | undefined> }).env
-const baseUrl = env.VITE_API_BASE_URL ?? '/api'
+const env = (import.meta as ImportMeta & {
+  env: { PROD: boolean; VITE_API_BASE_URL?: string }
+}).env
+const baseUrl = import.meta.env.PROD ? '/api' : env.VITE_API_BASE_URL ?? '/api'
 
 function headers(): Record<string, string> {
   return { 'Content-Type': 'application/json' }
