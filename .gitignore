@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.wrangler/
+.azure/.preview-temp/
+services/api/local.settings.json
+.dev.vars*
+.env
+.env.*
+*.local
