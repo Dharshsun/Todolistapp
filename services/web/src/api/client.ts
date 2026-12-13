@@ -2,19 +2,9 @@ import type { Task, TaskDraft } from '../types'
 
 const env = (import.meta as ImportMeta & { env: Record<string, string | undefined> }).env
 const baseUrl = env.VITE_API_BASE_URL ?? '/api'
-const browserIdStorageKey = 'todo_browser_id'
 
 function headers(): Record<string, string> {
   return { 'Content-Type': 'application/json' }
-}
-
-function browserId(): string {
-  let id = window.localStorage.getItem(browserIdStorageKey)
-  if (!id) {
-    id = crypto.randomUUID()
-    window.localStorage.setItem(browserIdStorageKey, id)
-  }
-  return id
 }
 
 function mapTask(row: Record<string, unknown>): Task {
@@ -53,7 +43,6 @@ function taskPayload(draft: TaskDraft) {
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
-    credentials: 'include',
     headers: { ...headers(), ...(init.headers as Record<string, string> ?? {}) },
   })
   if (!response.ok) {
@@ -68,9 +57,6 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
 }
 
 export const liveClient = {
-  async initializeSession(): Promise<void> {
-    await request('/auth/me', { headers: { 'X-Browser-Id': browserId() } })
-  },
   async list(): Promise<Task[]> {
     const response = await request('/tasks')
     return (await response.json() as Record<string, unknown>[]).map(mapTask)

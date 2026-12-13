@@ -21,43 +21,23 @@ function toLocalDateTimeValue(date: Date): string {
 }
 
 function App() {
-  const [sessionReady, setSessionReady] = useState(false)
   const [tasks, setTasks] = useState<Task[]>([])
   const [error, setError] = useState('')
+  const [loading, setLoading] = useState(true)
   const [view, setView] = useState<'active' | 'completed'>('active')
   const [editorOpen, setEditorOpen] = useState(false)
   const [draft, setDraft] = useState<TaskDraft>(emptyDraft)
   const [editingId, setEditingId] = useState<string>()
 
-  async function initializeSession() {
-    try {
-      await liveClient.initializeSession()
-      setSessionReady(true)
-      setError('')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to prepare this browser session')
-    }
-  }
-
   useEffect(() => {
-    void liveClient.initializeSession()
-      .then(() => {
-        setSessionReady(true)
+    void liveClient.list()
+      .then((items) => {
+        setTasks(items)
         setError('')
       })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Unable to prepare this browser session'))
+      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Unable to load tasks'))
+      .finally(() => setLoading(false))
   }, [])
-
-  useEffect(() => {
-    if (sessionReady) {
-      void liveClient.list()
-        .then((items) => {
-          setTasks(items)
-          setError('')
-        })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Unable to load tasks'))
-    }
-  }, [sessionReady])
 
   async function saveTask() {
     if (!draft.title.trim()) return
@@ -113,21 +93,6 @@ function App() {
     }
   }
 
-  if (!sessionReady) {
-    return <FluentProvider theme={webLightTheme}>
-      <main className="sign-in">
-        <Card className="sign-in-card">
-          <div className="brand-mark">T</div>
-          <Text as="h1" size={600} weight="semibold">Personal Todo</Text>
-          <Text as="p" block>This browser is preparing a private task list.</Text>
-          {error
-            ? <><Text role="alert" block>{error}</Text><Button appearance="primary" onClick={() => void initializeSession()}>Retry</Button></>
-            : <Text size={200} as="p" block>Starting your browser session…</Text>}
-        </Card>
-      </main>
-    </FluentProvider>
-  }
-
   const visibleTasks = tasks.filter((task) => view === 'active' ? !task.completed : task.completed)
 
   return <FluentProvider theme={webLightTheme}>
@@ -142,15 +107,15 @@ function App() {
             <ArrowClockwise24Regular /> Completed
           </ToolbarButton>
         </Toolbar>
-        <div className="account"><Text size={200}>Private to this browser</Text></div>
+        <div className="account"><Text size={200}>Shared public list</Text></div>
       </aside>
       <main className="content">
-        <header className="content-header"><div><Text size={600} weight="semibold">{view === 'active' ? 'My tasks' : 'Completed'}</Text><Text block size={200}>Personal workspace</Text></div>
+        <header className="content-header"><div><Text size={600} weight="semibold">{view === 'active' ? 'Tasks' : 'Completed'}</Text><Text block size={200}>Shared with everyone who has the link</Text></div>
           <Button appearance="primary" icon={<Add24Regular />} onClick={() => openEditor()}>New task</Button>
         </header>
         {error && <Text role="alert" block>{error}</Text>}
         <section className="task-list" aria-live="polite">
-          {visibleTasks.length === 0 && <Card className="empty-state"><Text weight="semibold">Nothing here</Text><Text block>{view === 'active' ? 'Create a task to get started.' : 'Completed tasks will appear here.'}</Text></Card>}
+          {visibleTasks.length === 0 && <Card className="empty-state"><Text weight="semibold">{loading ? 'Loading tasks…' : 'Nothing here'}</Text><Text block>{loading ? 'Getting the shared task list.' : view === 'active' ? 'Create a task to get started.' : 'Completed tasks will appear here.'}</Text></Card>}
           {visibleTasks.map((task) => <Card className="task-card" key={task.id}>
             <Checkbox aria-label={`Complete ${task.title}`} checked={task.completed} onChange={() => toggleComplete(task)} />
             <div className="task-main">

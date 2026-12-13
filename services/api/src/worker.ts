@@ -1,11 +1,10 @@
-import { createSessionToken, sessionCookie, sessionTokenFromRequest, verifySessionToken } from './auth.js'
 import { nextOccurrence } from './recurrence.js'
 import { processDueReminders } from './reminder.js'
 import { reminderSyncStatement } from './reminders.js'
 import { validateTask } from './validation.js'
 import type { Env, TaskRow } from './types.js'
 
-const legacyAccountSubject = 'personal'
+const sharedAccountSubject = 'public'
 
 function json(body: unknown, status = 200, headers: HeadersInit = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -21,47 +20,6 @@ function json(body: unknown, status = 200, headers: HeadersInit = {}): Response 
 function allowedOrigin(request: Request): boolean {
   const origin = request.headers.get('Origin')
   return origin === null || origin === new URL(request.url).origin
-}
-
-async function authenticatedSubject(request: Request, env: Env): Promise<string | null> {
-  if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) return null
-  const token = sessionTokenFromRequest(request)
-  return token ? verifySessionToken(token, env.SESSION_SECRET) : null
-}
-
-async function initializeBrowserSession(request: Request, env: Env): Promise<Response> {
-  if (!allowedOrigin(request)) return json({ error: 'Origin not allowed' }, 403)
-  if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) {
-    return json({ error: 'Browser sessions are not configured. Set a random SESSION_SECRET of at least 32 characters.' }, 503)
-  }
-
-  const token = sessionTokenFromRequest(request)
-  let subject = token ? await verifySessionToken(token, env.SESSION_SECRET) : null
-  if (!subject) {
-    const browserId = request.headers.get('X-Browser-Id') ?? ''
-    subject = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(browserId)
-      ? browserId
-      : crypto.randomUUID()
-    await env.DB.batch([
-      env.DB.prepare(
-        `insert into app_state(key,value) values('legacy_owner',?1)
-         on conflict(key) do nothing`,
-      ).bind(subject),
-      env.DB.prepare(
-        `update tasks set account_subject=?1
-         where account_subject=?2
-           and exists (select 1 from app_state where key='legacy_owner' and value=?1)`,
-      ).bind(subject, legacyAccountSubject),
-      env.DB.prepare(
-        `update task_reminders set account_subject=?1
-         where account_subject=?2
-           and exists (select 1 from app_state where key='legacy_owner' and value=?1)`,
-      ).bind(subject, legacyAccountSubject),
-    ])
-  }
-
-  const refreshedToken = await createSessionToken(env.SESSION_SECRET, subject)
-  return json({ authenticated: true }, 200, { 'Set-Cookie': sessionCookie(refreshedToken) })
 }
 
 function isReminderTask(task: TaskRow) {
@@ -268,14 +226,10 @@ async function routeApi(request: Request, env: Env): Promise<Response> {
   const parts = pathname.split('/').filter(Boolean)
 
   if (pathname === '/api/health' && request.method === 'GET') return json({ status: 'ok' })
-  if (pathname === '/api/auth/me' && request.method === 'GET') {
-    return initializeBrowserSession(request, env)
-  }
 
   if (parts[0] !== 'api' || parts[1] !== 'tasks') return json({ error: 'Not found' }, 404)
-  const subject = await authenticatedSubject(request, env)
-  if (!subject) return json({ error: 'Browser session expired. Reload the app to create a new session.' }, 401)
   if (!allowedOrigin(request)) return json({ error: 'Origin not allowed' }, 403)
+  const subject = sharedAccountSubject
 
   if (parts.length === 2 && request.method === 'GET') {
     const result = await env.DB.prepare(
