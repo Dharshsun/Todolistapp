@@ -2,9 +2,19 @@ import type { Task, TaskDraft } from '../types'
 
 const env = (import.meta as ImportMeta & { env: Record<string, string | undefined> }).env
 const baseUrl = env.VITE_API_BASE_URL ?? '/api'
+const browserIdStorageKey = 'todo_browser_id'
 
 function headers(): Record<string, string> {
   return { 'Content-Type': 'application/json' }
+}
+
+function browserId(): string {
+  let id = window.localStorage.getItem(browserIdStorageKey)
+  if (!id) {
+    id = crypto.randomUUID()
+    window.localStorage.setItem(browserIdStorageKey, id)
+  }
+  return id
 }
 
 function mapTask(row: Record<string, unknown>): Task {
@@ -58,15 +68,8 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
 }
 
 export const liveClient = {
-  async session(): Promise<boolean> {
-    const response = await request('/auth/me')
-    return (await response.json() as { authenticated: boolean }).authenticated
-  },
-  async login(password: string): Promise<void> {
-    await request('/auth/login', { method: 'POST', body: JSON.stringify({ password }) })
-  },
-  async logout(): Promise<void> {
-    await request('/auth/logout', { method: 'POST', body: '{}' })
+  async initializeSession(): Promise<void> {
+    await request('/auth/me', { headers: { 'X-Browser-Id': browserId() } })
   },
   async list(): Promise<Task[]> {
     const response = await request('/tasks')

@@ -2,10 +2,10 @@ import { useEffect, useState } from 'react'
 import {
   FluentProvider, webLightTheme, Button, Text, Card, Checkbox, Dialog, DialogSurface,
   DialogTitle, DialogBody, DialogActions, DialogContent, Dropdown, Option, Input,
-  Textarea, Field, Toolbar, ToolbarButton, Badge, Persona,
+  Textarea, Field, Toolbar, ToolbarButton, Badge,
 } from '@fluentui/react-components'
 import { Add24Regular, CheckmarkCircle24Regular, Delete24Regular, Edit24Regular,
-  ArrowClockwise24Regular, Calendar24Regular, SignOut24Regular } from '@fluentui/react-icons'
+  ArrowClockwise24Regular, Calendar24Regular } from '@fluentui/react-icons'
 import { liveClient } from './api/client'
 import type { Task, TaskDraft, Priority, Recurrence } from './types'
 import './App.css'
@@ -21,8 +21,7 @@ function toLocalDateTimeValue(date: Date): string {
 }
 
 function App() {
-  const [signedIn, setSignedIn] = useState(false)
-  const [password, setPassword] = useState('')
+  const [sessionReady, setSessionReady] = useState(false)
   const [tasks, setTasks] = useState<Task[]>([])
   const [error, setError] = useState('')
   const [view, setView] = useState<'active' | 'completed'>('active')
@@ -30,14 +29,27 @@ function App() {
   const [draft, setDraft] = useState<TaskDraft>(emptyDraft)
   const [editingId, setEditingId] = useState<string>()
 
+  async function initializeSession() {
+    try {
+      await liveClient.initializeSession()
+      setSessionReady(true)
+      setError('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to prepare this browser session')
+    }
+  }
+
   useEffect(() => {
-    void liveClient.session()
-      .then(setSignedIn)
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Unable to check sign-in status'))
+    void liveClient.initializeSession()
+      .then(() => {
+        setSessionReady(true)
+        setError('')
+      })
+      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Unable to prepare this browser session'))
   }, [])
 
   useEffect(() => {
-    if (signedIn) {
+    if (sessionReady) {
       void liveClient.list()
         .then((items) => {
           setTasks(items)
@@ -45,7 +57,7 @@ function App() {
         })
         .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : 'Unable to load tasks'))
     }
-  }, [signedIn])
+  }, [sessionReady])
 
   async function saveTask() {
     if (!draft.title.trim()) return
@@ -101,44 +113,16 @@ function App() {
     }
   }
 
-  async function signIn() {
-    try {
-      await liveClient.login(password)
-      setPassword('')
-      setError('')
-      setSignedIn(true)
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to sign in')
-    }
-  }
-
-  async function signOut() {
-    try {
-      await liveClient.logout()
-      setTasks([])
-      setError('')
-      setSignedIn(false)
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to sign out')
-    }
-  }
-
-  if (!signedIn) {
+  if (!sessionReady) {
     return <FluentProvider theme={webLightTheme}>
       <main className="sign-in">
         <Card className="sign-in-card">
           <div className="brand-mark">T</div>
           <Text as="h1" size={600} weight="semibold">Personal Todo</Text>
-          <Text as="p" block>One calm place for the things that matter.</Text>
-          <form onSubmit={(event) => { event.preventDefault(); void signIn() }}>
-            <Field label="Password" required>
-              <Input type="password" autoComplete="current-password" value={password}
-                onChange={(_, data) => setPassword(data.value)} />
-            </Field>
-            <Button appearance="primary" size="large" type="submit" disabled={!password}>Sign in</Button>
-          </form>
-          {error && <Text role="alert" block>{error}</Text>}
-          <Text size={200} as="p" block>Private single-account sign-in</Text>
+          <Text as="p" block>This browser is preparing a private task list.</Text>
+          {error
+            ? <><Text role="alert" block>{error}</Text><Button appearance="primary" onClick={() => void initializeSession()}>Retry</Button></>
+            : <Text size={200} as="p" block>Starting your browser session…</Text>}
         </Card>
       </main>
     </FluentProvider>
@@ -158,9 +142,7 @@ function App() {
             <ArrowClockwise24Regular /> Completed
           </ToolbarButton>
         </Toolbar>
-        <div className="account"><Persona name="Personal account" secondaryText="Signed in" />
-          <Button appearance="subtle" icon={<SignOut24Regular />} aria-label="Sign out" onClick={() => void signOut()} />
-        </div>
+        <div className="account"><Text size={200}>Private to this browser</Text></div>
       </aside>
       <main className="content">
         <header className="content-header"><div><Text size={600} weight="semibold">{view === 'active' ? 'My tasks' : 'Completed'}</Text><Text block size={200}>Personal workspace</Text></div>

@@ -1,13 +1,11 @@
-import { createSessionToken, fingerprint, sessionCookie, sessionTokenFromRequest, verifyPassword, verifySessionToken } from './auth.js'
+import { createSessionToken, sessionCookie, sessionTokenFromRequest, verifySessionToken } from './auth.js'
 import { nextOccurrence } from './recurrence.js'
 import { processDueReminders } from './reminder.js'
 import { reminderSyncStatement } from './reminders.js'
 import { validateTask } from './validation.js'
 import type { Env, TaskRow } from './types.js'
 
-const accountSubject = 'personal'
-const loginWindowSeconds = 15 * 60
-const maximumLoginAttempts = 8
+const legacyAccountSubject = 'personal'
 
 function json(body: unknown, status = 200, headers: HeadersInit = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -25,51 +23,45 @@ function allowedOrigin(request: Request): boolean {
   return origin === null || origin === new URL(request.url).origin
 }
 
-async function authenticated(request: Request, env: Env): Promise<boolean> {
-  if (!env.SESSION_SECRET) return false
+async function authenticatedSubject(request: Request, env: Env): Promise<string | null> {
+  if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) return null
   const token = sessionTokenFromRequest(request)
-  return token ? verifySessionToken(token, env.SESSION_SECRET) : false
+  return token ? verifySessionToken(token, env.SESSION_SECRET) : null
 }
 
-async function login(request: Request, env: Env): Promise<Response> {
-  if (!env.APP_PASSWORD || env.APP_PASSWORD.length < 16
-      || !env.SESSION_SECRET || env.SESSION_SECRET.length < 32) {
-    return json({ error: 'Authentication is not configured securely' }, 503)
+async function initializeBrowserSession(request: Request, env: Env): Promise<Response> {
+  if (!allowedOrigin(request)) return json({ error: 'Origin not allowed' }, 403)
+  if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 32) {
+    return json({ error: 'Browser sessions are not configured. Set a random SESSION_SECRET of at least 32 characters.' }, 503)
   }
 
-  const clientIp = request.headers.get('CF-Connecting-IP') ?? 'unknown'
-  const ipHash = await fingerprint(clientIp, env.SESSION_SECRET)
-  const now = Math.floor(Date.now() / 1000)
-  const attempt = await env.DB.prepare(
-    `insert into login_attempts(ip_hash,attempts,window_started_at)
-     values(?1,1,?2)
-     on conflict(ip_hash) do update set
-       attempts=case when login_attempts.window_started_at <= excluded.window_started_at - ?3
-                     then 1 else login_attempts.attempts + 1 end,
-       window_started_at=case when login_attempts.window_started_at <= excluded.window_started_at - ?3
-                              then excluded.window_started_at else login_attempts.window_started_at end
-     returning attempts,window_started_at`,
-  ).bind(ipHash, now, loginWindowSeconds).first<{ attempts: number; window_started_at: number }>()
-
-  if (attempt && attempt.attempts > maximumLoginAttempts) {
-    const retryAfter = Math.max(1, attempt.window_started_at + loginWindowSeconds - now)
-    return json({ error: 'Too many sign-in attempts. Try again later.' }, 429, { 'Retry-After': String(retryAfter) })
+  const token = sessionTokenFromRequest(request)
+  let subject = token ? await verifySessionToken(token, env.SESSION_SECRET) : null
+  if (!subject) {
+    const browserId = request.headers.get('X-Browser-Id') ?? ''
+    subject = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(browserId)
+      ? browserId
+      : crypto.randomUUID()
+    await env.DB.batch([
+      env.DB.prepare(
+        `insert into app_state(key,value) values('legacy_owner',?1)
+         on conflict(key) do nothing`,
+      ).bind(subject),
+      env.DB.prepare(
+        `update tasks set account_subject=?1
+         where account_subject=?2
+           and exists (select 1 from app_state where key='legacy_owner' and value=?1)`,
+      ).bind(subject, legacyAccountSubject),
+      env.DB.prepare(
+        `update task_reminders set account_subject=?1
+         where account_subject=?2
+           and exists (select 1 from app_state where key='legacy_owner' and value=?1)`,
+      ).bind(subject, legacyAccountSubject),
+    ])
   }
 
-  let body: { password?: unknown }
-  try {
-    body = await request.json() as { password?: unknown }
-  } catch {
-    return json({ error: 'Invalid request body' }, 400)
-  }
-  if (typeof body.password !== 'string' || body.password.length > 1024
-      || !await verifyPassword(body.password, env.APP_PASSWORD, env.SESSION_SECRET)) {
-    return json({ error: 'Invalid password' }, 401)
-  }
-
-  await env.DB.prepare('delete from login_attempts where ip_hash=?1').bind(ipHash).run()
-  const token = await createSessionToken(env.SESSION_SECRET)
-  return json({ authenticated: true }, 200, { 'Set-Cookie': sessionCookie(token) })
+  const refreshedToken = await createSessionToken(env.SESSION_SECRET, subject)
+  return json({ authenticated: true }, 200, { 'Set-Cookie': sessionCookie(refreshedToken) })
 }
 
 function isReminderTask(task: TaskRow) {
@@ -102,13 +94,13 @@ function insertTaskStatement(env: Env, id: string, subject: string, task: Return
   )
 }
 
-async function getTask(env: Env, id: string): Promise<TaskRow | null> {
+async function getTask(env: Env, id: string, subject: string): Promise<TaskRow | null> {
   return env.DB.prepare(
     'select * from tasks where id=?1 and account_subject=?2',
-  ).bind(id, accountSubject).first<TaskRow>()
+  ).bind(id, subject).first<TaskRow>()
 }
 
-async function createTask(request: Request, env: Env): Promise<Response> {
+async function createTask(request: Request, env: Env, subject: string): Promise<Response> {
   let task: ReturnType<typeof validateTask>
   try {
     task = validateTask(await request.json() as Record<string, unknown>)
@@ -119,7 +111,7 @@ async function createTask(request: Request, env: Env): Promise<Response> {
   const id = crypto.randomUUID()
   const row: TaskRow = {
     id,
-    account_subject: accountSubject,
+    account_subject: subject,
     title: task.title,
     notes: task.notes,
     due_at: task.dueAt,
@@ -135,16 +127,16 @@ async function createTask(request: Request, env: Env): Promise<Response> {
   }
 
   await env.DB.batch([
-    insertTaskStatement(env, id, accountSubject, task),
-    reminderSyncStatement(env.DB, accountSubject, isReminderTask(row)),
+    insertTaskStatement(env, id, subject, task),
+    reminderSyncStatement(env.DB, subject, isReminderTask(row)),
   ])
-  const created = await getTask(env, id)
+  const created = await getTask(env, id, subject)
   if (!created) throw new Error('Task insert completed without a readable task row')
   return json(created, 201)
 }
 
-async function updateTask(request: Request, env: Env, id: string): Promise<Response> {
-  const existing = await getTask(env, id)
+async function updateTask(request: Request, env: Env, id: string, subject: string): Promise<Response> {
+  const existing = await getTask(env, id, subject)
   if (!existing) return json({ error: 'Task not found' }, 404)
 
   let task: ReturnType<typeof validateTask>
@@ -181,32 +173,32 @@ async function updateTask(request: Request, env: Env, id: string): Promise<Respo
       task.reminderLeadMinutes,
       task.timezone,
       id,
-      accountSubject,
+      subject,
     ),
-    reminderSyncStatement(env.DB, accountSubject, isReminderTask(row)),
+    reminderSyncStatement(env.DB, subject, isReminderTask(row)),
   ])
   if (!results[0].meta.changes) return json({ error: 'Task not found' }, 404)
 
-  const updated = await getTask(env, id)
+  const updated = await getTask(env, id, subject)
   if (!updated) throw new Error('Updated task row could not be read')
   return json(updated)
 }
 
-async function deleteTask(env: Env, id: string): Promise<Response> {
-  const existing = await getTask(env, id)
+async function deleteTask(env: Env, id: string, subject: string): Promise<Response> {
+  const existing = await getTask(env, id, subject)
   if (!existing) return json({ error: 'Task not found' }, 404)
 
   const results = await env.DB.batch([
     env.DB.prepare('delete from task_reminders where task_id=?1 and account_subject=?2')
-      .bind(id, accountSubject),
+      .bind(id, subject),
     env.DB.prepare('delete from tasks where id=?1 and account_subject=?2')
-      .bind(id, accountSubject),
+      .bind(id, subject),
   ])
   if (!results[1].meta.changes) return json({ error: 'Task not found' }, 404)
   return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } })
 }
 
-async function completeTask(request: Request, env: Env, id: string): Promise<Response> {
+async function completeTask(request: Request, env: Env, id: string, subject: string): Promise<Response> {
   let body: { completed?: unknown }
   try {
     body = await request.json() as { completed?: unknown }
@@ -217,7 +209,7 @@ async function completeTask(request: Request, env: Env, id: string): Promise<Res
     return json({ error: 'Invalid completion value' }, 400)
   }
 
-  const current = await getTask(env, id)
+  const current = await getTask(env, id, subject)
   if (!current) return json({ error: 'Task not found' }, 404)
   const completed = body.completed !== false
   const updated: TaskRow = {
@@ -230,8 +222,8 @@ async function completeTask(request: Request, env: Env, id: string): Promise<Res
       `update tasks set completed=?1,completed_at=?2,
        updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
        where id=?3 and account_subject=?4`,
-    ).bind(Number(completed), updated.completed_at, id, accountSubject),
-    reminderSyncStatement(env.DB, accountSubject, isReminderTask(updated)),
+    ).bind(Number(completed), updated.completed_at, id, subject),
+    reminderSyncStatement(env.DB, subject, isReminderTask(updated)),
   ]
 
   let nextId: string | null = null
@@ -258,15 +250,15 @@ async function completeTask(request: Request, env: Env, id: string): Promise<Res
         completed_at: null,
       }
       statements.push(
-        insertTaskStatement(env, nextId, accountSubject, nextTask),
-        reminderSyncStatement(env.DB, accountSubject, isReminderTask(nextRow)),
+        insertTaskStatement(env, nextId, subject, nextTask),
+        reminderSyncStatement(env.DB, subject, isReminderTask(nextRow)),
       )
     }
   }
 
   const results = await env.DB.batch(statements)
   if (!results[0].meta.changes) return json({ error: 'Task not found' }, 404)
-  const saved = await getTask(env, id)
+  const saved = await getTask(env, id, subject)
   if (!saved) throw new Error('Updated task row could not be read')
   return json(saved)
 }
@@ -276,21 +268,13 @@ async function routeApi(request: Request, env: Env): Promise<Response> {
   const parts = pathname.split('/').filter(Boolean)
 
   if (pathname === '/api/health' && request.method === 'GET') return json({ status: 'ok' })
-
-  if (pathname === '/api/auth/login' && request.method === 'POST') {
-    if (!allowedOrigin(request)) return json({ error: 'Origin not allowed' }, 403)
-    return login(request, env)
-  }
-  if (pathname === '/api/auth/logout' && request.method === 'POST') {
-    if (!allowedOrigin(request)) return json({ error: 'Origin not allowed' }, 403)
-    return json({ authenticated: false }, 200, { 'Set-Cookie': sessionCookie('', 0) })
-  }
   if (pathname === '/api/auth/me' && request.method === 'GET') {
-    return json({ authenticated: await authenticated(request, env) })
+    return initializeBrowserSession(request, env)
   }
 
   if (parts[0] !== 'api' || parts[1] !== 'tasks') return json({ error: 'Not found' }, 404)
-  if (!await authenticated(request, env)) return json({ error: 'Authentication required' }, 401)
+  const subject = await authenticatedSubject(request, env)
+  if (!subject) return json({ error: 'Browser session expired. Reload the app to create a new session.' }, 401)
   if (!allowedOrigin(request)) return json({ error: 'Origin not allowed' }, 403)
 
   if (parts.length === 2 && request.method === 'GET') {
@@ -298,10 +282,10 @@ async function routeApi(request: Request, env: Env): Promise<Response> {
       `select * from tasks where account_subject=?1
        order by completed asc,case when due_at is null then 1 else 0 end asc,
                 due_at asc,created_at desc`,
-    ).bind(accountSubject).all<TaskRow>()
+    ).bind(subject).all<TaskRow>()
     return json(result.results)
   }
-  if (parts.length === 2 && request.method === 'POST') return createTask(request, env)
+  if (parts.length === 2 && request.method === 'POST') return createTask(request, env, subject)
 
   let id: string
   try {
@@ -313,10 +297,10 @@ async function routeApi(request: Request, env: Env): Promise<Response> {
 
   if (parts.length === 4 && parts[3] === 'complete'
       && (request.method === 'POST' || request.method === 'PATCH')) {
-    return completeTask(request, env, id)
+    return completeTask(request, env, id, subject)
   }
-  if (parts.length === 3 && request.method === 'PATCH') return updateTask(request, env, id)
-  if (parts.length === 3 && request.method === 'DELETE') return deleteTask(env, id)
+  if (parts.length === 3 && request.method === 'PATCH') return updateTask(request, env, id, subject)
+  if (parts.length === 3 && request.method === 'DELETE') return deleteTask(env, id, subject)
   return json({ error: 'Method not allowed' }, 405)
 }
 

@@ -1,5 +1,5 @@
 const cookieName = 'todo_session'
-const sessionLifetimeSeconds = 60 * 60 * 24 * 7
+const sessionLifetimeSeconds = 60 * 60 * 24 * 365
 const encoder = new TextEncoder()
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -15,6 +15,7 @@ function fromBase64Url(value: string): Uint8Array {
 }
 
 async function signingKey(secret: string): Promise<CryptoKey> {
+  if (secret.length < 32) throw new Error('SESSION_SECRET must be at least 32 characters')
   return crypto.subtle.importKey(
     'raw',
     encoder.encode(secret),
@@ -24,34 +25,13 @@ async function signingKey(secret: string): Promise<CryptoKey> {
   )
 }
 
-export function constantTimeEqual(left: Uint8Array, right: Uint8Array): boolean {
-  let difference = left.length ^ right.length
-  const length = Math.max(left.length, right.length)
-  for (let index = 0; index < length; index += 1) {
-    difference |= (left[index] ?? 0) ^ (right[index] ?? 0)
-  }
-  return difference === 0
-}
-
-export async function verifyPassword(attempt: string, expected: string, secret: string): Promise<boolean> {
-  if (!secret) return false
-  const key = await signingKey(secret)
-  const [attemptDigest, expectedDigest] = await Promise.all([
-    crypto.subtle.sign('HMAC', key, encoder.encode(attempt)),
-    crypto.subtle.sign('HMAC', key, encoder.encode(expected)),
-  ])
-  return constantTimeEqual(new Uint8Array(attemptDigest), new Uint8Array(expectedDigest))
-}
-
-export async function fingerprint(value: string, secret: string): Promise<string> {
-  const key = await signingKey(secret)
-  const digest = await crypto.subtle.sign('HMAC', key, encoder.encode(value))
-  return toBase64Url(new Uint8Array(digest))
-}
-
-export async function createSessionToken(secret: string, now = Date.now()): Promise<string> {
+export async function createSessionToken(
+  secret: string,
+  subject: string,
+  now = Date.now(),
+): Promise<string> {
   const payload = toBase64Url(encoder.encode(JSON.stringify({
-    subject: 'personal',
+    subject,
     expiresAt: Math.floor(now / 1000) + sessionLifetimeSeconds,
   })))
   const key = await signingKey(secret)
@@ -59,10 +39,14 @@ export async function createSessionToken(secret: string, now = Date.now()): Prom
   return `${payload}.${toBase64Url(new Uint8Array(signature))}`
 }
 
-export async function verifySessionToken(token: string, secret: string, now = Date.now()): Promise<boolean> {
-  if (!secret) return false
+export async function verifySessionToken(
+  token: string,
+  secret: string,
+  now = Date.now(),
+): Promise<string | null> {
+  if (secret.length < 32) return null
   const [payload, signature, extra] = token.split('.')
-  if (!payload || !signature || extra !== undefined) return false
+  if (!payload || !signature || extra !== undefined) return null
 
   try {
     const key = await signingKey(secret)
@@ -75,16 +59,17 @@ export async function verifySessionToken(token: string, secret: string, now = Da
       signatureBuffer,
       encoder.encode(payload),
     )
-    if (!valid) return false
+    if (!valid) return null
 
     const claims: unknown = JSON.parse(new TextDecoder().decode(fromBase64Url(payload)))
-    if (typeof claims !== 'object' || claims === null) return false
+    if (typeof claims !== 'object' || claims === null) return null
     const session = claims as { subject?: unknown; expiresAt?: unknown }
-    return session.subject === 'personal'
-      && typeof session.expiresAt === 'number'
-      && session.expiresAt > Math.floor(now / 1000)
+    if (typeof session.subject !== 'string' || !session.subject
+        || typeof session.expiresAt !== 'number'
+        || session.expiresAt <= Math.floor(now / 1000)) return null
+    return session.subject
   } catch {
-    return false
+    return null
   }
 }
 
@@ -98,6 +83,6 @@ export function sessionTokenFromRequest(request: Request): string | null {
   return null
 }
 
-export function sessionCookie(token: string, maxAge = sessionLifetimeSeconds): string {
-  return `${cookieName}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`
+export function sessionCookie(token: string): string {
+  return `${cookieName}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${sessionLifetimeSeconds}`
 }
